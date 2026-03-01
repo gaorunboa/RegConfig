@@ -1,0 +1,84 @@
+
+ON CONFLICT (key) DO UPDATE SET
+    value = EXCLUDED.value,
+    description = EXCLUDED.description,
+    updated_at = NOW()
+WHERE config.value != EXCLUDED.value;
+
+-- 创建索引以提高查询性能
+CREATE INDEX IF NOT EXISTS idx_config_updated_at ON config(updated_at);
+
+-- 创建更新时间戳自动更新的函数
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+-- 创建触发器自动更新 updated_at
+DROP TRIGGER IF EXISTS update_config_updated_at ON config;
+CREATE TRIGGER update_config_updated_at
+    BEFORE UPDATE ON config
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();
+
+-- 添加注释
+COMMENT ON TABLE config IS '系统配置表，类似Windows注册表的键值对存储';
+COMMENT ON COLUMN config.key IS '配置键名，采用点分命名法，如 redis.host, subtitle.color.lower';
+COMMENT ON COLUMN config.value IS '配置值，支持字符串、数字、列表、字典等格式';
+COMMENT ON COLUMN config.description IS '配置说明，描述该配置项的用途';
+COMMENT ON COLUMN config.updated_at IS '最后更新时间，由触发器自动维护';
+
+-- 创建视图：按前缀分组查看配置
+CREATE OR REPLACE VIEW config_by_prefix AS
+SELECT 
+    split_part(key, '.', 1) as prefix,
+    count(*) as config_count,
+    jsonb_object_agg(key, value) as configurations
+FROM config
+GROUP BY split_part(key, '.', 1);
+
+-- 创建函数：获取配置历史（可用于审计）
+CREATE OR REPLACE FUNCTION get_config_history(p_key VARCHAR)
+RETURNS TABLE(
+    old_value TEXT,
+    new_value TEXT,
+    change_time TIMESTAMP
+) AS $$
+BEGIN
+    RETURN QUERY
+    SELECT 
+        old_val::TEXT,
+        new_val::TEXT,
+        change_time
+    FROM config_history
+    WHERE key = p_key
+    ORDER BY change_time DESC;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 可选：创建配置历史表（需要开启审计功能时使用）
+/*
+CREATE TABLE IF NOT EXISTS config_history (
+    id SERIAL PRIMARY KEY,
+    key VARCHAR(255) NOT NULL,
+    old_value TEXT,
+    new_value TEXT,
+    change_time TIMESTAMP DEFAULT NOW(),
+    changed_by VARCHAR(100)
+);
+
+CREATE INDEX idx_config_history_key ON config_history(key);
+CREATE INDEX idx_config_history_change_time ON config_history(change_time);
+*/
+
+-- 显示初始化完成信息
+DO $$
+BEGIN
+    RAISE NOTICE '数据库 configdb 初始化完成，共创建 % 条配置记录', (SELECT COUNT(*) FROM config);
+END $$;
+
+
+

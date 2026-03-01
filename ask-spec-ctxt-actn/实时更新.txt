@@ -1,0 +1,1188 @@
+实时更新
+
+根据您的要求，我来帮您将现有的 Redis Hash 方案改为纯 Redis Streams 方案。这是一个很好的方向，可以让配置变更的发布/订阅更加清晰。
+
+## 改造方案
+
+### 1. 核心设计思路
+
+```
+配置写入 → PostgreSQL (持久化) → Redis Streams (事件发布)
+                    ↓
+               消费者订阅
+                    ↓
+          host_a_display.py (实时更新)
+          host_b_subtitle.py (配置更新)
+```
+
+### 2. 修改后的代码
+
+#### 【修改1】config_manager.py - 改为 Streams 版本
+
+```python
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+import os
+import sys
+
+# CRITICAL: Set environment variables BEFORE any other imports
+os.environ['PGCLIENTENCODING'] = 'UTF8'
+os.environ['LANG'] = 'en_US.UTF-8'
+os.environ['LC_ALL'] = 'en_US.UTF-8'
+os.environ['PYTHONIOENCODING'] = 'utf-8'
+
+# Force Windows console to UTF-8
+if sys.platform == 'win32':
+    try:
+        import subprocess
+        subprocess.run('chcp 65001', shell=True, capture_output=True)
+    except:
+        pass
+
+# Now import other modules
+import redis
+import psycopg2
+import json
+import threading
+import time
+from utils import str_to_python, python_to_str
+
+class ConfigManager:
+    """
+    配置管理器，提供类似注册表的键值存储，支持多租户隔离。
+    使用 Redis Streams 作为配置变更的事件总线。
+    缓存键格式: {namespace}:{group}:{data_id}
+    """
+    def __init__(self, redis_host='192.168.10.61', redis_port=6379, redis_db=0, redis_password='Am147258369',
+                 pg_host='192.168.10.61', pg_port=5432, pg_db='configdb',
+                 pg_user='postgres', pg_password='Am147258369', 
+                 stream_key='config:stream',          # Redis Stream 键名
+                 consumer_group='config_group',        # 消费者组名
+                 consumer_name=None,                    # 消费者名，不指定则自动生成
+                 default_namespace='default', 
+                 default_group='default'):
+        
+        self.stream_key = stream_key
+        self.consumer_group = consumer_group
+        self.consumer_name = consumer_name or f"consumer-{os.getpid()}"
+        self.default_namespace = default_namespace
+        self.default_group = default_group
+        self._listener_thread = None
+        self._running = False
+        self._callbacks = []  # 存储回调函数
+        
+        # Redis connection
+        try:
+            self.redis = redis.Redis(
+                host=redis_host, 
+                port=redis_port, 
+                db=redis_db,
+                password=redis_password,
+                decode_responses=True,   # 字符串解码
+                socket_connect_timeout=5,
+                charset='utf-8',
+                errors='strict'
+            )
+            self.redis.ping()
+            print("? Redis连接成功")
+            
+            # 创建消费者组（如果不存在）
+            self._ensure_consumer_group()
+            
+        except Exception as e:
+            print(f"? Redis连接失败: {e}")
+            self.redis = None
+        
+        # PostgreSQL connection - with multiple fallback methods
+        self.pg_conn = None
+        connection_attempts = [
+            # Method 1: With client_encoding parameter
+            lambda: psycopg2.connect(
+                host=pg_host, port=pg_port, dbname=pg_db,
+                user=pg_user, password=pg_password,
+                connect_timeout=5, client_encoding='UTF8'
+            ),
+            # Method 2: With connection string
+            lambda: psycopg2.connect(
+                f"host='{pg_host}' port='{pg_port}' dbname='{pg_db}' "
+                f"user='{pg_user}' password='{pg_password}' "
+                f"client_encoding='UTF8' connect_timeout=5"
+            ),
+            # Method 3: Without encoding (fallback)
+            lambda: psycopg2.connect(
+                host=pg_host, port=pg_port, dbname=pg_db,
+                user=pg_user, password=pg_password,
+                connect_timeout=5
+            )
+        ]
+        
+        for attempt, connect_func in enumerate(connection_attempts, 1):
+            try:
+                print(f"尝试连接PostgreSQL (方法 {attempt})...")
+                self.pg_conn = connect_func()
+                
+                # Set client encoding explicitly after connection
+                if self.pg_conn:
+                    cur = self.pg_conn.cursor()
+                    cur.execute("SET client_encoding TO 'UTF8';")
+                    cur.execute("SHOW client_encoding")
+                    encoding = cur.fetchone()
+                    cur.close()
+                    print(f"? PostgreSQL连接成功 (方法 {attempt}, 编码: {encoding[0]})")
+                    break
+                    
+            except Exception as e:
+                print(f"  方法 {attempt} 失败: {type(e).__name__}: {e}")
+                if self.pg_conn:
+                    try:
+                        self.pg_conn.close()
+                    except:
+                        pass
+                    self.pg_conn = None
+                continue
+        
+        if not self.pg_conn:
+            print("? 所有PostgreSQL连接方法均失败")
+
+    def _ensure_consumer_group(self):
+        """确保消费者组存在"""
+        try:
+            # 检查流是否存在
+            if not self.redis.exists(self.stream_key):
+                # 创建空流并添加一个虚拟消息来创建组
+                self.redis.xadd(self.stream_key, {'init': '1'}, maxlen=1)
+                self.redis.xtrim(self.stream_key, maxlen=0)  # 删除所有消息
+                
+            # 创建消费者组
+            try:
+                self.redis.xgroup_create(self.stream_key, self.consumer_group, id='0', mkstream=True)
+                print(f"? 创建消费者组: {self.consumer_group}")
+            except redis.exceptions.ResponseError as e:
+                if 'BUSYGROUP' in str(e):
+                    # 组已存在
+                    pass
+                else:
+                    raise
+        except Exception as e:
+            print(f"?? 消费者组初始化失败: {e}")
+
+    def _make_cache_key(self, data_id, namespace=None, group=None):
+        """
+        构建Redis键: {namespace}:{group}:{data_id}
+        """
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        return f"{ns}:{grp}:{data_id}"
+
+    def _parse_cache_key(self, cache_key):
+        """
+        解析Redis键，返回 (namespace, group, data_id)
+        格式: {namespace}:{group}:{data_id}
+        """
+        parts = cache_key.split(':', 2)
+        if len(parts) == 3:
+            return parts[0], parts[1], parts[2]
+        return self.default_namespace, self.default_group, cache_key
+
+    def get(self, key, default=None, namespace=None, group=None):
+        """
+        获取配置值，直接从PostgreSQL读取（保证数据一致性）
+        """
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        
+        if not self.pg_conn:
+            print("?? 数据库连接未初始化")
+            return default
+
+        # 从PostgreSQL获取
+        try:
+            cur = self.pg_conn.cursor()
+            cur.execute("SELECT value FROM config WHERE namespace = %s AND group_name = %s AND data_id = %s",
+                        (ns, grp, key))
+            row = cur.fetchone()
+            cur.close()
+            if row:
+                return str_to_python(row[0])
+        except Exception as e:
+            print(f"?? PostgreSQL读取失败: {e}")
+
+        return default
+
+    def set(self, key, value, description='', namespace=None, group=None):
+        """
+        设置配置值，写入PostgreSQL后发布变更事件到Redis Stream
+        """
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        str_value = python_to_str(value)
+        
+        # 写入PostgreSQL
+        try:
+            cur = self.pg_conn.cursor()
+            cur.execute("""
+                INSERT INTO config (namespace, group_name, data_id, value, description, updated_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT ON CONSTRAINT unique_config DO UPDATE
+                SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = NOW()
+                RETURNING updated_at
+            """, (ns, grp, key, str_value, description))
+            
+            # 获取更新时间
+            updated_at = cur.fetchone()[0]
+            self.pg_conn.commit()
+            cur.close()
+            print(f"? 配置已写入PostgreSQL: {ns}/{grp}/{key} = {value}")
+            
+            # 发布变更事件到Redis Stream
+            if self.redis:
+                event_data = {
+                    'type': 'config.update',
+                    'namespace': ns,
+                    'group': grp,
+                    'key': key,
+                    'value': str_value,
+                    'description': description,
+                    'updated_at': str(updated_at)
+                }
+                
+                self.redis.xadd(
+                    self.stream_key,
+                    event_data,
+                    maxlen=1000  # 保留最近1000条变更记录
+                )
+                print(f"? 配置变更事件已发布到Stream: {ns}/{grp}/{key}")
+                
+        except Exception as e:
+            print(f"? PostgreSQL写入失败: {e}")
+            self.pg_conn.rollback()
+            return
+            
+    def set_many(self, mapping, description='', namespace=None, group=None):
+        """
+        批量设置配置。
+        mapping: dict {key: value}
+        所有项使用相同的 namespace/group 和 description。
+        """
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        
+        try:
+            cur = self.pg_conn.cursor()
+            
+            for key, value in mapping.items():
+                str_value = python_to_str(value)
+                
+                # PostgreSQL
+                cur.execute("""
+                    INSERT INTO config (namespace, group_name, data_id, value, description, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT ON CONSTRAINT unique_config DO UPDATE
+                    SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = NOW()
+                """, (ns, grp, key, str_value, description))
+                
+            self.pg_conn.commit()
+            cur.close()
+            print(f"? 已批量写入PostgreSQL: {len(mapping)} 条配置 (namespace={ns}, group={grp})")
+            
+            # 批量发布变更事件（每个配置单独发布，便于消费者精确处理）
+            if self.redis:
+                for key, value in mapping.items():
+                    str_value = python_to_str(value)
+                    event_data = {
+                        'type': 'config.update',
+                        'namespace': ns,
+                        'group': grp,
+                        'key': key,
+                        'value': str_value,
+                        'description': description,
+                        'updated_at': str(time.time())
+                    }
+                    
+                    self.redis.xadd(
+                        self.stream_key,
+                        event_data,
+                        maxlen=1000
+                    )
+                print(f"? 已发布 {len(mapping)} 条配置变更事件到Stream")
+                
+        except Exception as e:
+            print(f"? PostgreSQL批量写入失败: {e}")
+            self.pg_conn.rollback()
+            return
+
+    def delete(self, key, namespace=None, group=None):
+        """删除配置项并发布删除事件"""
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        
+        # 从PostgreSQL删除
+        try:
+            cur = self.pg_conn.cursor()
+            cur.execute("DELETE FROM config WHERE namespace = %s AND group_name = %s AND data_id = %s",
+                        (ns, grp, key))
+            self.pg_conn.commit()
+            cur.close()
+            print(f"? 已从PostgreSQL删除: {ns}/{grp}/{key}")
+            
+            # 发布删除事件
+            if self.redis:
+                event_data = {
+                    'type': 'config.delete',
+                    'namespace': ns,
+                    'group': grp,
+                    'key': key,
+                    'updated_at': str(time.time())
+                }
+                
+                self.redis.xadd(
+                    self.stream_key,
+                    event_data,
+                    maxlen=1000
+                )
+                print(f"? 配置删除事件已发布到Stream: {ns}/{grp}/{key}")
+                
+        except Exception as e:
+            print(f"? PostgreSQL删除失败: {e}")
+            self.pg_conn.rollback()
+
+    def subscribe(self, callback, namespace=None, group=None, keys=None):
+        """
+        订阅配置变更
+        callback: 回调函数，接收参数 (namespace, group, key, value, event_type)
+        namespace: 如果指定，只监听特定命名空间
+        group: 如果指定，只监听特定分组
+        keys: 如果指定，只监听特定key列表
+        """
+        self._callbacks.append({
+            'callback': callback,
+            'namespace': namespace,
+            'group': group,
+            'keys': keys
+        })
+        
+        # 如果还没有启动监听线程，启动它
+        if not self._running:
+            self._start_listener()
+
+    def _start_listener(self):
+        """启动流监听线程"""
+        self._running = True
+        self._listener_thread = threading.Thread(target=self._listen_stream, daemon=True)
+        self._listener_thread.start()
+        print(f"? 配置监听线程已启动，消费者: {self.consumer_name}")
+
+    def _listen_stream(self):
+        """监听Redis Stream"""
+        last_id = '>'  # '>' 表示只接收未传递给其他消费者的消息
+        
+        while self._running:
+            try:
+                # 读取消息
+                messages = self.redis.xreadgroup(
+                    self.consumer_group,
+                    self.consumer_name,
+                    {self.stream_key: last_id},
+                    count=10,
+                    block=5000  # 阻塞5秒
+                )
+                
+                if messages:
+                    for stream, stream_messages in messages:
+                        for msg_id, msg_data in stream_messages:
+                            try:
+                                # 处理消息
+                                self._process_message(msg_data)
+                                # 确认消息处理完成
+                                self.redis.xack(self.stream_key, self.consumer_group, msg_id)
+                            except Exception as e:
+                                print(f"?? 处理消息失败: {e}")
+                                
+            except Exception as e:
+                print(f"?? 监听流时出错: {e}")
+                time.sleep(1)
+
+    def _process_message(self, msg_data):
+        """处理收到的消息"""
+        event_type = msg_data.get('type')
+        
+        if event_type == 'config.update':
+            ns = msg_data.get('namespace')
+            grp = msg_data.get('group')
+            key = msg_data.get('key')
+            value = str_to_python(msg_data.get('value'))
+            
+            # 通知所有匹配的回调
+            for cb_info in self._callbacks:
+                # 检查命名空间过滤
+                if cb_info['namespace'] and cb_info['namespace'] != ns:
+                    continue
+                # 检查分组过滤
+                if cb_info['group'] and cb_info['group'] != grp:
+                    continue
+                # 检查key列表过滤
+                if cb_info['keys'] and key not in cb_info['keys']:
+                    continue
+                    
+                try:
+                    cb_info['callback'](ns, grp, key, value, 'update')
+                except Exception as e:
+                    print(f"?? 回调函数执行失败: {e}")
+                    
+        elif event_type == 'config.delete':
+            ns = msg_data.get('namespace')
+            grp = msg_data.get('group')
+            key = msg_data.get('key')
+            
+            for cb_info in self._callbacks:
+                if cb_info['namespace'] and cb_info['namespace'] != ns:
+                    continue
+                if cb_info['group'] and cb_info['group'] != grp:
+                    continue
+                if cb_info['keys'] and key not in cb_info['keys']:
+                    continue
+                    
+                try:
+                    cb_info['callback'](ns, grp, key, None, 'delete')
+                except Exception as e:
+                    print(f"?? 回调函数执行失败: {e}")
+
+    def get_all_with_prefix(self, prefix, namespace=None, group=None):
+        """
+        获取指定前缀的所有配置项，返回字典。
+        直接从PostgreSQL查询（保证数据一致性）
+        """
+        if not self.pg_conn:
+            print("?? 数据库连接未初始化")
+            return {}
+            
+        try:
+            cur = self.pg_conn.cursor()
+            
+            # 构建查询条件
+            query = "SELECT namespace, group_name, data_id, value FROM config WHERE data_id LIKE %s"
+            params = [f"{prefix}%"]
+            
+            if namespace is not None:
+                query += " AND namespace = %s"
+                params.append(namespace)
+            if group is not None:
+                query += " AND group_name = %s"
+                params.append(group)
+                
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            cur.close()
+            
+            result = {}
+            for ns, grp, data_id, value in rows:
+                # 如果指定了namespace/group，只返回符合条件的
+                if (namespace is None or ns == namespace) and (group is None or grp == group):
+                    result[data_id] = str_to_python(value)
+                    
+            return result
+            
+        except Exception as e:
+            print(f"?? PostgreSQL读取失败: {e}")
+            return {}
+
+    def get_all_by_namespace(self, namespace):
+        """获取指定命名空间下的所有配置"""
+        return self.get_all_with_prefix('', namespace=namespace)
+
+    def get_all_by_group(self, namespace, group):
+        """获取指定命名空间和分组下的所有配置"""
+        return self.get_all_with_prefix('', namespace=namespace, group=group)
+
+    def get_history(self, key, namespace=None, group=None, limit=100):
+        """
+        获取配置的变更历史（从Stream中读取）
+        """
+        ns = namespace if namespace is not None else self.default_namespace
+        grp = group if group is not None else self.default_group
+        cache_key = self._make_cache_key(key, ns, grp)
+        
+        try:
+            # 从Stream读取历史消息
+            messages = self.redis.xrevrange(self.stream_key, '+', '-', count=limit)
+            history = []
+            
+            for msg_id, msg_data in messages:
+                if (msg_data.get('type') in ['config.update', 'config.delete'] and
+                    msg_data.get('namespace') == ns and
+                    msg_data.get('group') == grp and
+                    msg_data.get('key') == key):
+                    history.append({
+                        'id': msg_id,
+                        'type': msg_data.get('type'),
+                        'value': str_to_python(msg_data.get('value')) if 'value' in msg_data else None,
+                        'description': msg_data.get('description', ''),
+                        'timestamp': msg_data.get('updated_at')
+                    })
+                    
+            return history
+            
+        except Exception as e:
+            print(f"?? 读取历史失败: {e}")
+            return []
+
+    def close(self):
+        """关闭连接"""
+        self._running = False
+        if self._listener_thread and self._listener_thread.is_alive():
+            self._listener_thread.join(timeout=2)
+            
+        if self.pg_conn:
+            self.pg_conn.close()
+            print("? PostgreSQL连接已关闭")
+        if self.redis:
+            self.redis.close()
+            print("? Redis连接已关闭")
+
+
+# =====================================================
+# 测试代码
+# =====================================================
+if __name__ == "__main__":
+    print("=" * 50)
+    print("ConfigManager Redis Streams 测试")
+    print("=" * 50)
+    
+    def on_config_change(namespace, group, key, value, event_type):
+        """配置变更回调函数示例"""
+        if event_type == 'update':
+            print(f"?? 配置更新: {namespace}/{group}/{key} = {value}")
+        else:
+            print(f"??? 配置删除: {namespace}/{group}/{key}")
+    
+    cm = None
+    try:
+        # 1. 初始化
+        print("\n?? 正在测试数据库连接...")
+        cm = ConfigManager()
+        
+        if not cm.redis or not cm.pg_conn:
+            print("\n? 数据库连接测试失败！")
+            exit(1)
+        
+        print("\n? 所有数据库连接成功！")
+        
+        # 2. 订阅配置变更
+        cm.subscribe(on_config_change)
+        
+        # 3. 测试设置配置
+        print("\n" + "=" * 50)
+        print("测试配置设置和事件发布")
+        print("=" * 50)
+        
+        cm.set('test.key', 'Hello Streams!', '测试配置')
+        cm.set('test.key2', [1, 2, 3], '列表测试')
+        
+        # 等待事件处理
+        time.sleep(1)
+        
+        # 4. 测试批量设置
+        print("\n" + "=" * 50)
+        print("测试批量设置")
+        print("=" * 50)
+        
+        cm.set_many({
+            'batch.key1': 100,
+            'batch.key2': {'a': 1, 'b': 2},
+            'batch.key3': True
+        }, '批量测试')
+        
+        time.sleep(1)
+        
+        # 5. 测试获取配置
+        print("\n" + "=" * 50)
+        print("测试获取配置")
+        print("=" * 50)
+        
+        val = cm.get('test.key')
+        print(f"test.key = {val}")
+        
+        # 6. 测试前缀查询
+        print("\n" + "=" * 50)
+        print("测试前缀查询")
+        print("=" * 50)
+        
+        batch_configs = cm.get_all_with_prefix('batch.')
+        print(f"batch. 前缀配置: {batch_configs}")
+        
+        # 7. 测试历史记录
+        print("\n" + "=" * 50)
+        print("测试历史记录")
+        print("=" * 50)
+        
+        history = cm.get_history('test.key')
+        print(f"test.key 变更历史:")
+        for h in history:
+            print(f"  {h['timestamp']}: {h['type']} - {h['value']}")
+        
+        # 8. 测试删除
+        print("\n" + "=" * 50)
+        print("测试删除")
+        print("=" * 50)
+        
+        cm.delete('test.key')
+        cm.delete('test.key2')
+        
+        for key in ['batch.key1', 'batch.key2', 'batch.key3']:
+            cm.delete(key)
+        
+        time.sleep(1)
+        
+        print("\n" + "=" * 50)
+        print("? 所有测试完成！")
+        print("=" * 50)
+        
+    except Exception as e:
+        print(f"\n? 测试过程中出现错误: {e}")
+        import traceback
+        traceback.print_exc()
+        
+    finally:
+        if cm:
+            cm.close()
+```
+
+#### 【修改2】host_a_display.py - 改为订阅配置变更
+
+```python
+# host_a_display.py (Redis Streams 版本)
+import tkinter as tk
+from PIL import Image, ImageTk
+import cv2
+import numpy as np
+import redis
+import time
+from config_manager import ConfigManager
+
+# 全局配置缓存
+config_cache = {}
+
+def on_config_change(namespace, group, key, value, event_type):
+    """配置变更回调函数"""
+    global config_cache
+    
+    if event_type == 'update':
+        config_cache[key] = value
+        print(f"?? 配置更新: {key} = {value}")
+    elif event_type == 'delete':
+        if key in config_cache:
+            del config_cache[key]
+            print(f"??? 配置删除: {key}")
+
+def update_config_from_cache():
+    """从缓存更新本地变量"""
+    global display_x, display_y, display_width, display_height
+    global redis_host, redis_port, redis_password
+    global bg_opacity, debug_mode, update_interval
+    
+    display_x = int(config_cache.get('display_x', 100))
+    display_y = int(config_cache.get('display_y', 100))
+    display_width = int(config_cache.get('display_width', 800))
+    display_height = int(config_cache.get('display_height', 200))
+    redis_host = config_cache.get('redis_host', 'localhost')
+    redis_port = int(config_cache.get('redis_port', 6379))
+    redis_password = config_cache.get('redis_password', 'Am147258369')
+    bg_opacity = float(config_cache.get('background_opacity', 0.7))
+    debug_mode = config_cache.get('debug_mode', False)
+    update_interval = int(float(config_cache.get('image_update_interval', 0.1)) * 1000)
+
+def main():
+    global config_cache, display_x, display_y, display_width, display_height
+    global redis_host, redis_port, redis_password
+    global bg_opacity, debug_mode, update_interval
+    
+    # 初始化配置管理器 - 使用正确的密码
+    cm = ConfigManager(
+        redis_host='localhost',      # 主机A本地Redis
+        redis_password='Am147258369', # Redis密码
+        pg_host='localhost',          # PostgreSQL也在本地
+        pg_db='configdb',
+        pg_user='postgres',
+        pg_password='Am147258369'     # PostgreSQL密码
+    )
+
+    # 检查数据库连接
+    if not cm.redis or not cm.pg_conn:
+        print("? 数据库连接失败，程序退出")
+        return
+
+    # 一次性读取所有配置到缓存
+    try:
+        # 读取所有需要的配置
+        config_keys = [
+            'display_x', 'display_y', 'display_width', 'display_height',
+            'redis_host', 'redis_port', 'redis_password',
+            'background_opacity', 'debug_mode', 'image_update_interval'
+        ]
+        
+        for key in config_keys:
+            config_cache[key] = cm.get(key)
+        
+        # 更新本地变量
+        update_config_from_cache()
+        
+        print(f"?? 显示配置加载成功:")
+        print(f"  位置: ({display_x}, {display_y})")
+        print(f"  大小: {display_width}x{display_height}")
+        print(f"  Redis: {redis_host}:{redis_port}")
+        print(f"  更新间隔: {update_interval}ms")
+        print(f"  调试模式: {debug_mode}")
+        
+    except Exception as e:
+        print(f"? 读取配置失败: {e}")
+        return
+
+    # 订阅配置变更
+    cm.subscribe(on_config_change, keys=config_keys)
+
+    # 连接Redis（用于读取图片）
+    try:
+        r = redis.Redis(
+            host=redis_host, 
+            port=redis_port, 
+            password=redis_password,
+            decode_responses=False,
+            socket_connect_timeout=5,
+            socket_keepalive=True
+        )
+        # 测试连接
+        r.ping()
+        print("? Redis图片读取连接成功")
+    except Exception as e:
+        print(f"? Redis图片读取连接失败: {e}")
+        return
+
+    # 创建窗口
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.geometry(f"{display_width}x{display_height}+{display_x}+{display_y}")
+    root.attributes('-topmost', True)
+    root.attributes('-alpha', bg_opacity)
+    root.configure(bg='black')
+
+    # 创建显示标签
+    label = tk.Label(root, bg='black')
+    label.pack(fill=tk.BOTH, expand=True)
+
+    # 状态显示（仅在调试模式下）
+    status_label = None
+    if debug_mode:
+        status_label = tk.Label(root, text="初始化...", fg='white', bg='black', font=('Arial', 10))
+        status_label.pack(side=tk.BOTTOM)
+
+    # 性能统计
+    frame_count = 0
+    last_log_time = time.time()
+    last_image_time = 0
+
+    # 图片更新函数
+    def update_image():
+        nonlocal frame_count, last_log_time, last_image_time
+        
+        try:
+            # 从Redis获取图片
+            jpeg_data = r.get('subtitle_image')
+            
+            current_time = time.time()
+            
+            if jpeg_data:
+                # 解码JPEG数据
+                arr = np.frombuffer(jpeg_data, np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                
+                if img is not None and img.size > 0:
+                    # 转换为RGB
+                    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    
+                    # 获取图片原始尺寸
+                    h, w = img.shape[:2]
+                    
+                    # 计算缩放比例，保持宽高比
+                    scale = min(display_width / w, display_height / h)
+                    new_w = int(w * scale)
+                    new_h = int(h * scale)
+                    
+                    if new_w > 0 and new_h > 0:
+                        # 缩放图片
+                        img = cv2.resize(img, (new_w, new_h))
+                        
+                        # 创建黑色背景图
+                        background = np.zeros((display_height, display_width, 3), dtype=np.uint8)
+                        
+                        # 计算居中位置
+                        x_offset = (display_width - new_w) // 2
+                        y_offset = (display_height - new_h) // 2
+                        
+                        # 将图片放在黑色背景中央
+                        background[y_offset:y_offset+new_h, x_offset:x_offset+new_w] = img
+                        
+                        # 转换为PhotoImage
+                        im = Image.fromarray(background)
+                        imgtk = ImageTk.PhotoImage(image=im)
+                        
+                        # 更新显示
+                        label.imgtk = imgtk
+                        label.config(image=imgtk)
+                        
+                        last_image_time = current_time
+                        frame_count += 1
+                        
+                        # 每5秒打印一次统计信息
+                        if debug_mode and current_time - last_log_time >= 5:
+                            fps = frame_count / (current_time - last_log_time)
+                            status_label.config(text=f"? FPS: {fps:.1f} | 图片: {w}x{h}")
+                            frame_count = 0
+                            last_log_time = current_time
+                    elif debug_mode:
+                        status_label.config(text="? 图片尺寸无效")
+                elif debug_mode:
+                    status_label.config(text="? 无效图片数据")
+            else:
+                # 没有新图片时显示提示
+                if debug_mode and current_time - last_log_time >= 5:
+                    time_since_last = current_time - last_image_time if last_image_time > 0 else 0
+                    status_label.config(text=f"? 等待图片... {time_since_last:.1f}s")
+                    last_log_time = current_time
+                    
+        except redis.exceptions.ConnectionError:
+            if debug_mode and time.time() - last_log_time >= 5:
+                status_label.config(text="? Redis连接断开")
+                last_log_time = time.time()
+            # 尝试重新连接
+            try:
+                r.ping()
+            except:
+                pass
+                
+        except Exception as e:
+            if debug_mode and time.time() - last_log_time >= 5:
+                status_label.config(text=f"? 错误: {str(e)[:20]}")
+                last_log_time = time.time()
+        
+        # 使用缓存中的更新间隔
+        root.after(update_interval, update_image)
+
+    # 窗口移动和调整大小的函数（响应配置变更）
+    def update_window_geometry():
+        """根据缓存中的配置更新窗口位置和大小"""
+        root.geometry(f"{display_width}x{display_height}+{display_x}+{display_y}")
+        root.attributes('-alpha', bg_opacity)
+        
+        # 更新状态标签
+        if debug_mode and status_label:
+            status_label.config(text="窗口配置已更新")
+        
+        # 每2秒检查一次配置变更（作为备用机制）
+        root.after(2000, update_window_geometry)
+    
+    # 启动窗口几何更新
+    root.after(2000, update_window_geometry)
+
+    # 添加键盘退出功能
+    def on_key_press(event):
+        if event.keysym == 'Escape':
+            print("\n?? ESC按下，退出程序")
+            root.quit()
+
+    root.bind('<KeyPress>', on_key_press)
+    root.focus_set()
+
+    # 启动更新循环
+    update_image()
+    
+    print("?? 显示程序启动，按ESC退出")
+    root.mainloop()
+    
+    # 清理资源
+    cm.close()
+    r.close()
+    print("?? 程序已退出")
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n?? 用户中断，程序退出")
+    except Exception as e:
+        print(f"? 程序异常: {e}")
+        import traceback
+        traceback.print_exc()
+```
+
+#### 【修改3】host_b_subtitle.py - 改为订阅配置变更
+
+```python
+import cv2
+import numpy as np
+import mss
+import time
+import redis
+from config_manager import ConfigManager
+
+# 全局配置缓存
+config_cache = {}
+
+def on_config_change(namespace, group, key, value, event_type):
+    """配置变更回调函数"""
+    global config_cache
+    
+    if event_type == 'update':
+        config_cache[key] = value
+        print(f"?? 配置更新: {key} = {value}")
+    elif event_type == 'delete':
+        if key in config_cache:
+            del config_cache[key]
+            print(f"??? 配置删除: {key}")
+
+def update_config_from_cache():
+    """从缓存更新本地变量"""
+    global redis_host, redis_port, screenshot_region
+    global color_lower, color_upper, min_width, max_height
+    global interval, jpeg_quality, display_width
+    
+    redis_host = config_cache.get('redis_host', '192.168.1.100')
+    redis_port = int(config_cache.get('redis_port', 6379))
+    screenshot_region = config_cache.get('screenshot_region', [0, 0, 1920, 1080])
+    color_lower = np.array(config_cache.get('color_lower_hsv', [0, 0, 200]))
+    color_upper = np.array(config_cache.get('color_upper_hsv', [180, 50, 255]))
+    min_width = int(config_cache.get('min_subtitle_width', 200))
+    max_height = int(config_cache.get('max_subtitle_height', 100))
+    interval = float(config_cache.get('process_interval', 0.5))
+    jpeg_quality = int(config_cache.get('jpeg_quality', 80))
+    display_width = int(config_cache.get('display_width', 800))  # 用于缩放
+
+def main():
+    global config_cache
+    
+    # 初始化配置管理器（连接主机A上的Redis和PostgreSQL）
+    cm = ConfigManager(
+        redis_host='192.168.1.100',   # 主机A IP
+        pg_host='192.168.1.100',
+        pg_db='configdb',
+        pg_user='postgres',
+        pg_password='postgres'
+    )
+
+    # 读取所有需要的配置到缓存
+    config_keys = [
+        'redis_host', 'redis_port', 'screenshot_region',
+        'color_lower_hsv', 'color_upper_hsv', 'min_subtitle_width',
+        'max_subtitle_height', 'process_interval', 'jpeg_quality',
+        'display_width'
+    ]
+    
+    for key in config_keys:
+        config_cache[key] = cm.get(key)
+    
+    # 更新本地变量
+    update_config_from_cache()
+    
+    # 订阅配置变更
+    cm.subscribe(on_config_change, keys=config_keys)
+
+    # 初始化Redis连接（用于发送图片）
+    r = redis.Redis(
+        host=redis_host, 
+        port=redis_port, 
+        decode_responses=False,
+        socket_keepalive=True
+    )
+
+    # 初始化截图
+    sct = mss.mss()
+    
+    last_config_check = time.time()
+    config_check_interval = 1  # 每秒检查一次配置（作为备用机制）
+
+    print("主机B字幕捕获程序启动...")
+    while True:
+        current_time = time.time()
+        
+        # 定期从缓存更新本地变量（确保使用最新配置）
+        if current_time - last_config_check >= config_check_interval:
+            update_config_from_cache()
+            
+            # 更新监控区域
+            monitor = {
+                'left': screenshot_region[0],
+                'top': screenshot_region[1],
+                'width': screenshot_region[2],
+                'height': screenshot_region[3]
+            }
+            last_config_check = current_time
+        
+        # 截图
+        img = np.array(sct.grab(monitor))
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        
+        # 颜色分割
+        mask = cv2.inRange(hsv, color_lower, color_upper)
+        
+        # 形态学处理
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        subtitle_region = None
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w > min_width and h < max_height:
+                # 取最下方的区域（字幕通常在底部）
+                if subtitle_region is None or y > subtitle_region[1]:
+                    subtitle_region = (x, y, w, h)
+
+        if subtitle_region:
+            x, y, w, h = subtitle_region
+            cropped = img[y:y+h, x:x+w]
+            
+            # 可选：缩放到统一宽度
+            if w != display_width and display_width > 0:
+                cropped = cv2.resize(cropped, (display_width, int(h * display_width / w)))
+                
+            # 编码为JPEG
+            _, jpeg = cv2.imencode('.jpg', cropped, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+            
+            # 存入Redis（键名固定）
+            r.set('subtitle_image', jpeg.tobytes())
+
+        time.sleep(interval)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("主机B程序退出")
+```
+
+#### 【修改4】upload_from_excel.py - 使用Streams
+
+```python
+import pandas as pd
+import argparse
+import time
+from config_manager import ConfigManager
+from utils import str_to_python
+
+def upload_from_excel(excel_path, sheet_name='Settings', redis_host='localhost',
+                      pg_host='localhost', pg_db='configdb', pg_user='postgres', pg_pass='postgres',
+                      namespace='default', group='default'):
+    """
+    从Excel读取配置并上传到PostgreSQL，同时发布事件到Redis Stream。
+    Excel格式：第一列为Parameter，第二列为Value。
+    """
+    df = pd.read_excel(excel_path, sheet_name=sheet_name, index_col=0)
+    config_dict = {}
+    for key, row in df.iterrows():
+        val = row.iloc[0]  # Value列
+        # 如果是字符串，尝试解析为Python对象（如列表）
+        if isinstance(val, str):
+            val = str_to_python(val)
+        config_dict[key] = val
+
+    # 初始化配置管理器
+    cm = ConfigManager(
+        redis_host=redis_host,
+        pg_host=pg_host,
+        pg_db=pg_db,
+        pg_user=pg_user,
+        pg_password=pg_pass
+    )
+    
+    # 批量上传
+    cm.set_many(config_dict, description=f'从Excel导入: {excel_path}', 
+                namespace=namespace, group=group)
+    
+    # 等待一下确保事件发布完成
+    time.sleep(0.5)
+    
+    cm.close()
+    print(f"? 成功上传 {len(config_dict)} 条配置到PostgreSQL并发布到Redis Stream")
+    print(f"   命名空间: {namespace}, 分组: {group}")
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='从Excel上传配置到数据库')
+    parser.add_argument('excel', help='Excel文件路径')
+    parser.add_argument('--sheet', default='Settings', help='工作表名称')
+    parser.add_argument('--redis-host', default='localhost', help='Redis主机')
+    parser.add_argument('--pg-host', default='localhost', help='PostgreSQL主机')
+    parser.add_argument('--pg-db', default='configdb', help='PostgreSQL数据库名')
+    parser.add_argument('--pg-user', default='postgres', help='PostgreSQL用户')
+    parser.add_argument('--pg-pass', default='postgres', help='PostgreSQL密码')
+    parser.add_argument('--namespace', default='default', help='命名空间')
+    parser.add_argument('--group', default='default', help='分组')
+    args = parser.parse_args()
+
+    upload_from_excel(
+        excel_path=args.excel,
+        sheet_name=args.sheet,
+        redis_host=args.redis_host,
+        pg_host=args.pg_host,
+        pg_db=args.pg_db,
+        pg_user=args.pg_user,
+        pg_pass=args.pg_pass,
+        namespace=args.namespace,
+        group=args.group
+    )
+```
+
+## 3. 主要改动说明
+
+### 3.1 移除了什么？
+- **Redis Hash 缓存**：不再使用 `hset`/`hget` 存储配置
+- **`clear_cache()` 方法**：不再需要
+- **`warmup_cache()` 方法**：不再需要
+
+### 3.2 新增了什么？
+- **Redis Streams 事件总线**：配置变更时发布事件
+- **订阅机制**：`subscribe()` 方法注册回调函数
+- **配置变更监听**：自动接收配置更新
+- **历史记录查询**：`get_history()` 从Stream读取变更历史
+
+### 3.3 使用方式变化
+
+**旧方式（Hash）：**
+```python
+# 写入
+cm.set('key', value)
+# 读取
+val = cm.get('key')  # 从Redis缓存读取
+```
+
+**新方式（Streams）：**
+```python
+# 写入（自动发布事件）
+cm.set('key', value)
+
+# 读取（直接从PostgreSQL）
+val = cm.get('key')
+
+# 订阅变更
+def on_change(ns, grp, key, val, type):
+    print(f"配置变更: {key} = {val}")
+
+cm.subscribe(on_change)
+
+# 查询历史
+history = cm.get_history('key')
+```
+
+## 4. 优势
+
+1. **解耦**：配置生产者和消费者通过Streams解耦
+2. **实时性**：配置变更立即通知所有订阅者
+3. **可靠性**：Streams支持消息确认和重试
+4. **可追溯**：完整的配置变更历史
+5. **简单性**：纯Redis方案，无需额外组件
+
+## 5. 部署建议
+
+1. **设置Streams最大长度**：根据需求设置合适的`maxlen`，避免无限增长
+2. **消费者组**：多个实例可以组成消费者组，实现负载均衡
+3. **监控**：监控Stream长度和消费延迟
+
+这个方案完全符合您"纯Redis Streams"的要求，同时保持了原有的功能和易用性。

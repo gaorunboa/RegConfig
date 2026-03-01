@@ -1,0 +1,482 @@
+## 项目名称建议
+
+- **RegConfig** —— 简洁，暗示注册表风格的配置中心  
+- **ConfigHub** —— 突出配置中心的角色  
+- **PyRegistry** —— Python实现的注册表  
+- **SubtitleConfig** —— 若侧重于字幕场景，也可用此名  
+
+我推荐使用 **RegConfig**，下文以此为例。
+
+---
+
+## 目录结构设计
+
+```
+RegConfig/
+├── README.md
+├── requirements.txt                # 项目依赖
+├── config.xlsx                     # 示例Excel配置文件
+├── src/
+│   ├── __init__.py
+│   ├── config_manager.py           # 配置管理核心类（连接PostgreSQL/Redis，读写配置）
+│   ├── upload_from_excel.py        # 将Excel配置上传到PostgreSQL和Redis
+│   ├── host_b_subtitle.py          # 主机B：字幕捕获与发送
+│   ├── host_a_display.py           # 主机A：字幕显示窗口
+│   └── utils.py                    # 工具函数（类型转换等）
+├── tests/                           # 单元测试（可选）
+│   └── test_config_manager.py
+└── db/
+    └── init.sql                     # PostgreSQL初始化表结构
+```
+
+---
+
+## 文件列表及完整代码
+
+### 1. `requirements.txt`
+
+```txt
+redis==5.0.1
+psycopg2-binary==2.9.9
+pandas==2.1.4
+openpyxl==3.1.2
+opencv-python==4.8.1.78
+mss==9.0.1
+Pillow==10.1.0
+numpy==1.26.2
+```
+
+### 2. `db/init.sql`
+
+```sql
+-- 创建配置表
+CREATE TABLE IF NOT EXISTS config (
+    key         VARCHAR(255) PRIMARY KEY,
+    value       TEXT NOT NULL,
+    description TEXT,
+    updated_at  TIMESTAMP DEFAULT NOW()
+);
+
+-- 可选：插入一些默认配置
+INSERT INTO config (key, value, description) VALUES
+('redis_host', '192.168.1.100', 'Redis服务器IP'),
+('redis_port', '6379', 'Redis端口'),
+('screenshot_region', '0,0,1920,1080', '截图区域 x,y,w,h'),
+('color_lower_hsv', '0,0,200', '字幕颜色下限(H,S,V)'),
+('color_upper_hsv', '180,50,255', '字幕颜色上限(H,S,V)'),
+('min_subtitle_width', '200', '字幕最小宽度(像素)'),
+('max_subtitle_height', '100', '字幕最大高度(像素)'),
+('process_interval', '0.5', '处理间隔(秒)'),
+('display_x', '100', '主机A显示区域左上角x'),
+('display_y', '100', '主机A显示区域左上角y'),
+('display_width', '800', '显示区域宽度'),
+('display_height', '200', '显示区域高度'),
+('jpeg_quality', '80', 'JPEG压缩质量(1-100)')
+ON CONFLICT (key) DO NOTHING;
+```
+
+### 3. `src/utils.py`
+
+```python
+import ast
+
+def str_to_python(val: str):
+    """
+    将字符串转换为Python对象（数字、列表、字典等）。
+    如果转换失败，返回原字符串。
+    """
+    try:
+        return ast.literal_eval(val)
+    except (ValueError, SyntaxError):
+        return val
+
+def python_to_str(val):
+    """将Python对象转换为字符串存储"""
+    if isinstance(val, (list, tuple, dict, int, float, bool)):
+        return str(val)
+    return val
+```
+
+### 4. `src/config_manager.py`
+
+```python
+import redis
+import psycopg2
+from .utils import str_to_python, python_to_str
+
+class ConfigManager:
+    """
+    配置管理器，提供类似注册表的键值存储。
+    优先从Redis缓存读取，未命中则查询PostgreSQL并回填缓存。
+    """
+    def __init__(self, redis_host='localhost', redis_port=6379, redis_db=0,
+                 pg_host='localhost', pg_port=5432, pg_db='configdb',
+                 pg_user='postgres', pg_password='postgres', redis_hash_key='config:all'):
+        self.redis_hash_key = redis_hash_key
+        # Redis连接（decode_responses=True使返回字符串而非字节）
+        self.redis = redis.Redis(host=redis_host, port=redis_port, db=redis_db,
+                                 decode_responses=True)
+        # PostgreSQL连接
+        self.pg_conn = psycopg2.connect(
+            host=pg_host, port=pg_port, dbname=pg_db,
+            user=pg_user, password=pg_password
+        )
+
+    def get(self, key, default=None):
+        """
+        获取配置值，若不存在返回default。
+        值会自动转换回Python类型（如列表、数字）。
+        """
+        # 1. 从Redis Hash获取
+        val = self.redis.hget(self.redis_hash_key, key)
+        if val is not None:
+            return str_to_python(val)
+
+        # 2. 从PostgreSQL获取
+        cur = self.pg_conn.cursor()
+        cur.execute("SELECT value FROM config WHERE key = %s", (key,))
+        row = cur.fetchone()
+        cur.close()
+        if row:
+            val = row[0]
+            # 回填Redis
+            self.redis.hset(self.redis_hash_key, key, val)
+            return str_to_python(val)
+
+        return default
+
+    def set(self, key, value, description=''):
+        """
+        设置配置值，同时写入PostgreSQL和Redis。
+        """
+        str_value = python_to_str(value)
+        # 写入PostgreSQL
+        cur = self.pg_conn.cursor()
+        cur.execute("""
+            INSERT INTO config (key, value, description, updated_at)
+            VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = NOW()
+        """, (key, str_value, description))
+        self.pg_conn.commit()
+        cur.close()
+        # 写入Redis
+        self.redis.hset(self.redis_hash_key, key, str_value)
+
+    def set_many(self, mapping, description=''):
+        """
+        批量设置配置。
+        mapping: dict {key: value}
+        """
+        # 准备批量插入PostgreSQL
+        cur = self.pg_conn.cursor()
+        for key, value in mapping.items():
+            str_value = python_to_str(value)
+            cur.execute("""
+                INSERT INTO config (key, value, description, updated_at)
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (key) DO UPDATE
+                SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = NOW()
+            """, (key, str_value, description))
+        self.pg_conn.commit()
+        cur.close()
+        # 批量写入Redis
+        redis_mapping = {k: python_to_str(v) for k, v in mapping.items()}
+        self.redis.hset(self.redis_hash_key, mapping=redis_mapping)
+
+    def delete(self, key):
+        """删除配置项"""
+        cur = self.pg_conn.cursor()
+        cur.execute("DELETE FROM config WHERE key = %s", (key,))
+        self.pg_conn.commit()
+        cur.close()
+        self.redis.hdel(self.redis_hash_key, key)
+
+    def get_all_with_prefix(self, prefix):
+        """
+        获取指定前缀的所有配置项，返回字典。
+        """
+        # 从Redis获取所有配置
+        all_config = self.redis.hgetall(self.redis_hash_key)
+        # 筛选前缀
+        result = {k: str_to_python(v) for k, v in all_config.items() if k.startswith(prefix)}
+        # 如果Redis中没有，可以从数据库查询（这里简单返回空）
+        return result
+
+    def close(self):
+        """关闭数据库连接"""
+        self.pg_conn.close()
+        self.redis.close()
+```
+
+### 5. `src/upload_from_excel.py`
+
+```python
+import pandas as pd
+import argparse
+from src.config_manager import ConfigManager
+from src.utils import str_to_python
+
+def upload_from_excel(excel_path, sheet_name='Settings', redis_host='localhost',
+                      pg_host='localhost', pg_db='configdb', pg_user='postgres', pg_pass='postgres'):
+    """
+    从Excel读取配置并上传到PostgreSQL和Redis。
+    Excel格式：第一列为Parameter，第二列为Value。
+    """
+    df = pd.read_excel(excel_path, sheet_name=sheet_name, index_col=0)
+    config_dict = {}
+    for key, row in df.iterrows():
+        val = row.iloc[0]  # Value列
+        # 如果是字符串，尝试解析为Python对象（如列表）
+        if isinstance(val, str):
+            val = str_to_python(val)
+        config_dict[key] = val
+
+    # 初始化配置管理器
+    cm = ConfigManager(
+        redis_host=redis_host,
+        pg_host=pg_host,
+        pg_db=pg_db,
+        pg_user=pg_user,
+        pg_password=pg_pass
+    )
+    # 批量上传
+    cm.set_many(config_dict, description='从Excel导入')
+    cm.close()
+    print(f"成功上传 {len(config_dict)} 条配置到PostgreSQL和Redis。")
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='从Excel上传配置到数据库')
+    parser.add_argument('excel', help='Excel文件路径')
+    parser.add_argument('--sheet', default='Settings', help='工作表名称')
+    parser.add_argument('--redis-host', default='localhost', help='Redis主机')
+    parser.add_argument('--pg-host', default='localhost', help='PostgreSQL主机')
+    parser.add_argument('--pg-db', default='configdb', help='PostgreSQL数据库名')
+    parser.add_argument('--pg-user', default='postgres', help='PostgreSQL用户')
+    parser.add_argument('--pg-pass', default='postgres', help='PostgreSQL密码')
+    args = parser.parse_args()
+
+    upload_from_excel(
+        excel_path=args.excel,
+        sheet_name=args.sheet,
+        redis_host=args.redis_host,
+        pg_host=args.pg_host,
+        pg_db=args.pg_db,
+        pg_user=args.pg_user,
+        pg_pass=args.pg_pass
+    )
+```
+
+### 6. `src/host_b_subtitle.py`
+
+```python
+import cv2
+import numpy as np
+import mss
+import time
+from src.config_manager import ConfigManager
+
+def main():
+    # 初始化配置管理器（连接主机A上的Redis和PostgreSQL）
+    # 假设主机A IP为192.168.1.100，PostgreSQL也运行在主机A
+    cm = ConfigManager(
+        redis_host='192.168.1.100',   # 改为实际主机A IP
+        pg_host='192.168.1.100',
+        pg_db='configdb',
+        pg_user='postgres',
+        pg_password='postgres'
+    )
+
+    # 读取配置
+    redis_host = cm.get('redis_host', '192.168.1.100')
+    redis_port = int(cm.get('redis_port', 6379))
+    screenshot_region = cm.get('screenshot_region', [0,0,1920,1080])
+    color_lower = np.array(cm.get('color_lower_hsv', [0,0,200]))
+    color_upper = np.array(cm.get('color_upper_hsv', [180,50,255]))
+    min_width = int(cm.get('min_subtitle_width', 200))
+    max_height = int(cm.get('max_subtitle_height', 100))
+    interval = float(cm.get('process_interval', 0.5))
+    jpeg_quality = int(cm.get('jpeg_quality', 80))
+    display_width = int(cm.get('display_width', 800))  # 用于缩放（可选）
+
+    # 初始化Redis连接（用于发送图片）
+    import redis
+    r = redis.Redis(host=redis_host, port=redis_port, decode_responses=False)  # 二进制数据
+
+    # 初始化截图
+    sct = mss.mss()
+    monitor = {
+        'left': screenshot_region[0],
+        'top': screenshot_region[1],
+        'width': screenshot_region[2],
+        'height': screenshot_region[3]
+    }
+
+    print("主机B字幕捕获程序启动...")
+    while True:
+        # 截图
+        img = np.array(sct.grab(monitor))
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        # 颜色分割
+        mask = cv2.inRange(hsv, color_lower, color_upper)
+        # 形态学处理
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        subtitle_region = None
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w > min_width and h < max_height:
+                # 取最下方的区域（字幕通常在底部）
+                if subtitle_region is None or y > subtitle_region[1]:
+                    subtitle_region = (x, y, w, h)
+
+        if subtitle_region:
+            x, y, w, h = subtitle_region
+            cropped = img[y:y+h, x:x+w]
+            # 可选：缩放到统一宽度（便于显示）
+            # if w != display_width:
+            #     cropped = cv2.resize(cropped, (display_width, int(h * display_width / w)))
+            # 编码为JPEG
+            _, jpeg = cv2.imencode('.jpg', cropped, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+            # 存入Redis（键名固定）
+            r.set('subtitle_image', jpeg.tobytes())
+
+        time.sleep(interval)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("主机B程序退出")
+```
+
+### 7. `src/host_a_display.py`
+
+```python
+import tkinter as tk
+from PIL import Image, ImageTk
+import cv2
+import numpy as np
+import redis
+from src.config_manager import ConfigManager
+
+def main():
+    # 初始化配置管理器
+    cm = ConfigManager(
+        redis_host='localhost',   # 主机A本地Redis
+        pg_host='localhost',
+        pg_db='configdb',
+        pg_user='postgres',
+        pg_password='postgres'
+    )
+
+    # 读取显示配置
+    display_x = int(cm.get('display_x', 100))
+    display_y = int(cm.get('display_y', 100))
+    display_width = int(cm.get('display_width', 800))
+    display_height = int(cm.get('display_height', 200))
+    redis_host = cm.get('redis_host', 'localhost')
+    redis_port = int(cm.get('redis_port', 6379))
+
+    # 连接Redis（读取图片）
+    r = redis.Redis(host=redis_host, port=redis_port, decode_responses=False)
+
+    # 创建窗口
+    root = tk.Tk()
+    root.overrideredirect(True)  # 无边框
+    root.geometry(f"{display_width}x{display_height}+{display_x}+{display_y}")
+    root.attributes('-topmost', True)  # 置顶
+    root.configure(bg='black')  # 背景色
+
+    label = tk.Label(root, bg='black')
+    label.pack(fill=tk.BOTH, expand=True)
+
+    def update_image():
+        # 从Redis获取图片
+        jpeg_data = r.get('subtitle_image')
+        if jpeg_data:
+            # 解码
+            arr = np.frombuffer(jpeg_data, np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                # 转换为RGB
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                # 缩放到窗口大小
+                h, w = img.shape[:2]
+                if w != display_width or h != display_height:
+                    img = cv2.resize(img, (display_width, display_height))
+                # 转为PhotoImage
+                im = Image.fromarray(img)
+                imgtk = ImageTk.PhotoImage(image=im)
+                label.imgtk = imgtk
+                label.config(image=imgtk)
+        # 每100ms轮询
+        root.after(100, update_image)
+
+    update_image()
+    root.mainloop()
+
+if __name__ == '__main__':
+    main()
+```
+
+### 8. `README.md` 简要说明
+
+```markdown
+# RegConfig - 注册表风格的配置管理系统
+
+## 功能
+- 集中存储配置于 PostgreSQL
+- Redis 缓存加速读取
+- 支持从 Excel 批量导入配置
+- 实时字幕提取与远程显示示例
+
+## 安装
+```bash
+pip install -r requirements.txt
+```
+
+## 初始化数据库
+在 PostgreSQL 中创建数据库 `configdb`，然后执行 `db/init.sql`。
+
+## 使用步骤
+1. 编辑 `config.xlsx` 中的配置参数。
+2. 在主机 A 运行上传脚本：
+   ```
+   python -m src.upload_from_excel config.xlsx --redis-host 主机A_IP --pg-host 主机A_IP
+   ```
+3. 在主机 B 运行字幕捕获程序：
+   ```
+   python -m src.host_b_subtitle
+   ```
+4. 在主机 A 运行显示程序：
+   ```
+   python -m src.host_a_display
+   ```
+
+## 配置管理器 API
+```python
+from src.config_manager import ConfigManager
+cm = ConfigManager(redis_host='...', pg_host='...')
+value = cm.get('key', default)
+cm.set('key', value, description='...')
+cm.set_many({'key1': val1, 'key2': val2})
+cm.delete('key')
+cm.close()
+```
+```
+
+---
+
+## 总结
+
+以上代码提供了一个完整的配置管理解决方案，具有以下特点：
+
+- **集中存储**：所有配置持久化于 PostgreSQL。
+- **高速缓存**：Redis 提供微秒级读取，适合实时应用。
+- **Excel 交互**：非技术人员可通过 Excel 轻松修改配置。
+- **易于扩展**：ConfigManager 类封装所有操作，可轻松集成到其他模块。
+- **即拿即用**：附带字幕提取示例，验证整个流程。
+
+您可以根据实际网络环境调整 IP 地址和数据库连接参数。如有任何问题，欢迎进一步探讨！

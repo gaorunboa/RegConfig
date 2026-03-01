@@ -1,0 +1,132 @@
+您已经在向 Nacos 风格靠拢，因此 将 config 表也调整为三列是合理且推荐的做法
+
+根据 Nacos 的设计思路，将 `config` 表调整为包含 `namespace`、`group_name`、`data_id` 三列，**对于实现配置的多环境、多应用隔离以及未来与配置中心对齐是非常有益的**。但具体是否“有必要”取决于您的业务场景和长期规划。以下从多个角度分析，并提供迁移方案。
+
+---
+
+## 一、Nacos 配置模型简介
+Nacos 使用 **Namespace**、**Group** 和 **Data ID** 三级结构来唯一标识一个配置：
+- **Namespace**：用于隔离不同环境（如开发、测试、生产）或租户。
+- **Group**：通常代表一个应用或一组配置的分组（如 `application`、`common`）。
+- **Data ID**：具体的配置文件名或配置项标识（如 `redis.host`、`mysql.url`）。
+
+这种模型可以灵活地支持多环境、多应用的配置管理，并且天然支持配置的继承与覆盖。
+
+---
+
+## 二、现有 `config` 表设计的局限性
+您的 `config` 表目前是扁平化的键值对：
+```sql
+CREATE TABLE config (
+    key         VARCHAR(255) PRIMARY KEY,
+    value       TEXT NOT NULL,
+    description TEXT,
+    updated_at  TIMESTAMP DEFAULT NOW()
+);
+```
+这种设计简单直接，适用于单环境、单应用的场景。但如果系统需要：
+- 管理多个环境（如 dev、prod）的相同配置项；
+- 多个应用共享同一数据库但配置需要隔离；
+- 与 Nacos 或其他配置中心进行双向同步；
+
+那么扁平化的键就无法满足隔离需求，所有配置项都混在一起，必须通过 `key` 前缀来模拟层级（如 `dev.redis.host`），但这种方式难以维护，且无法利用数据库的约束保证唯一性。
+
+---
+
+## 三、调整为三列的优势
+1. **与 `transaction_facts` 表对齐**  
+   您已经在 `transaction_facts` 中使用了 `(namespace, group_name, data_id)` 记录配置变更事件。如果 `config` 表也采用相同结构，则可以通过这三列直接关联，轻松实现“当前值”与“历史事件”的对比和追溯。
+
+2. **天然支持多环境、多应用**  
+   例如：
+   - `namespace = 'prod'`, `group = 'app1'`, `data_id = 'redis.host'` 表示生产环境 app1 的 Redis 地址。
+   - `namespace = 'dev'`, `group = 'app1'`, `data_id = 'redis.host'` 表示开发环境 app1 的 Redis 地址。
+
+3. **符合 GitOps 配置对比模型**  
+   您的 `expected_config` 表同样使用这三列作为主键，使得期望值与实际值的对比查询变得非常直观。
+
+4. **便于未来迁移到 Nacos 等配置中心**  
+   如果未来需要将配置迁移到 Nacos，可以直接将这三列映射到 Nacos 的三级结构，无需修改数据模型。
+
+---
+
+## 四、迁移方案（将现有 `config` 表改为三列结构）
+
+### 步骤 1：新增列，并设置默认值
+假设现有 `key` 列的内容就是 `data_id`，我们需要增加 `namespace` 和 `group_name`，并给予合理的默认值（例如 `default`）。
+
+```sql
+-- 添加列，允许为空（因为已有数据）
+ALTER TABLE config ADD COLUMN namespace VARCHAR(100);
+ALTER TABLE config ADD COLUMN group_name VARCHAR(100);
+-- data_id 可以直接从 key 复制，或者重命名 key 列
+ALTER TABLE config ADD COLUMN data_id VARCHAR(100);
+
+-- 为现有数据填充默认值
+UPDATE config SET 
+    namespace = 'default',
+    group_name = 'default',
+    data_id = key;
+
+-- 现在将三列设置为 NOT NULL
+ALTER TABLE config ALTER COLUMN namespace SET NOT NULL;
+ALTER TABLE config ALTER COLUMN group_name SET NOT NULL;
+ALTER TABLE config ALTER COLUMN data_id SET NOT NULL;
+```
+
+### 步骤 2：调整主键和索引
+- 删除原有的主键约束（基于 `key`）。
+- 添加新的复合主键 `(namespace, group_name, data_id)`。
+- 如果需要保留 `key` 列，可以将其重命名为 `legacy_key` 或直接删除（视应用兼容性而定）。建议删除 `key` 列，避免数据冗余。
+
+```sql
+-- 删除旧主键
+ALTER TABLE config DROP CONSTRAINT config_pkey;
+
+-- 创建新主键
+ALTER TABLE config ADD PRIMARY KEY (namespace, group_name, data_id);
+
+-- 删除不再需要的 key 列（可选）
+ALTER TABLE config DROP COLUMN key;
+```
+
+### 步骤 3：更新应用代码
+所有查询 `config` 表的 SQL 都需要改为按三列查询。例如：
+```python
+# 旧方式
+cursor.execute("SELECT value FROM config WHERE key = %s", ('redis_host',))
+
+# 新方式
+cursor.execute("SELECT value FROM config WHERE namespace = %s AND group_name = %s AND data_id = %s",
+               ('default', 'default', 'redis_host'))
+```
+
+如果不想立即修改应用，可以创建一个视图，模拟原有的 `key` 结构：
+```sql
+CREATE VIEW config_flat AS
+SELECT 
+    data_id AS key,
+    value,
+    description,
+    updated_at
+FROM config;
+```
+但这只是临时方案，长期仍建议迁移。
+
+### 步骤 4：调整触发器、函数等
+之前创建的触发器 `update_config_updated_at` 仍然有效，因为 `updated_at` 列未变。但涉及 `key` 的函数（如 `get_config_history`）需要修改。
+
+### 步骤 5：验证数据
+查询新表结构，确保数据正确：
+```sql
+SELECT namespace, group_name, data_id, value, description, updated_at FROM config;
+```
+
+---
+
+## 五、是否需要调整的最终建议
+
+- **如果您的系统当前仅用于单一环境、单一应用，且短期内无多租户或配置中心迁移计划**，现有扁平结构完全够用，不必强行调整。您可以在 `transaction_facts` 中使用三列记录变更，但 `config` 表保持简单，两者通过 `data_id` 关联即可（需确保 `data_id` 唯一）。
+- **如果您的系统未来会扩展到多环境、多应用，或希望与 GitOps/Nacos 对齐**，强烈建议现在调整。虽然初期有一定改造成本，但长期可避免数据混乱和重复工作。
+
+从您已有的 `transaction_facts` 和 `expected_config` 表设计来看，您已经在向 Nacos 风格靠拢，因此 **将 `config` 表也调整为三列是合理且推荐的做法**，能够实现配置管理模块的内部一致性，并为后续扩展打下坚实基础。

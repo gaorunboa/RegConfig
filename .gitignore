@@ -1,0 +1,17 @@
+__pycache__/ 
+*.pyc 
+*.pyo 
+*.pyd 
+.Python 
+env/ 
+venv/ 
+ENV/ 
+env.bak/ 
+venv.bak/ 
+.vscode/ 
+.idea/ 
+*.log 
+subtitle_images/ 
+*.jpg 
+*.jpeg 
+*.png 

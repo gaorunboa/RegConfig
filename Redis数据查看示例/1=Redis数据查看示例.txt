@@ -1,0 +1,89 @@
+Redis数据查看示例
+四、Redis数据查看示例
+使用Redis CLI查看缓存内容：
+
+bash
+# 连接Redis
+redis-cli -h 192.168.10.61 -a Am147258369
+
+# 查看所有配置
+HGETALL config:all
+
+# 输出示例：
+1) "default:default:redis_host"
+2) "192.168.10.61"
+3) "prod:app1:redis_host"
+4) "192.168.1.100"
+5) "dev:app2:redis_port"
+6) "6380"
+
+# 查询特定命名空间的配置
+HSCAN config:all 0 MATCH "prod:*"
+
+# 删除特定缓存键
+HDEL config:all "default:default:test.key"
+
+=====================================
+
+S:\i\aa\ok\gix\a\RegConfig\RegConfig\Redis数据查看示例>REM # 连接Redis
+
+S:\i\aa\ok\gix\a\RegConfig\RegConfig\Redis数据查看示例>redis-cli -h 192.168.10.61 -a Am147258369
+Warning: Using a password with '-a' or '-u' option on the command line interface may not be safe.
+192.168.10.61:6379> HGETALL config:all
+(empty array)
+192.168.10.61:6379>
+
+能不能先写几行数据，我再查询一下？
+
+
+我来帮你先写入一些测试数据，然后再进行查询。以下是写入示例数据的命令：
+
+```bash
+# 连接Redis
+redis-cli -h 192.168.10.61 -a Am147258369
+
+# 写入一些示例配置数据到 config:all 哈希表
+HSET config:all "default:default:redis_host" "192.168.10.61"
+HSET config:all "default:default:redis_port" "6379"
+HSET config:all "default:default:redis_password" "Am147258369"
+HSET config:all "prod:app1:redis_host" "192.168.1.100"
+HSET config:all "prod:app1:redis_port" "6379"
+HSET config:all "prod:app1:redis_password" "prod123"
+HSET config:all "dev:app2:redis_host" "192.168.2.200"
+HSET config:all "dev:app2:redis_port" "6380"
+HSET config:all "dev:app2:redis_password" "dev123"
+HSET config:all "test:app3:redis_host" "192.168.3.150"
+HSET config:all "test:app3:redis_port" "6381"
+HSET config:all "test:app3:redis_timeout" "30"
+
+# 确认数据写入成功 - 查看所有配置
+HGETALL config:all
+
+# 查看指定字段的值
+HGET config:all "prod:app1:redis_host"
+
+# 按命名空间查询（生产环境配置）
+HSCAN config:all 0 MATCH "prod:*"
+
+# 按命名空间查询（开发环境配置）
+HSCAN config:all 0 MATCH "dev:*"
+
+# 查看哈希表长度
+HLEN config:all
+
+# 获取所有字段名
+HKEYS config:all
+
+# 获取所有字段值
+HVALS config:all
+
+# 检查特定字段是否存在
+HEXISTS config:all "prod:app1:redis_port"
+
+# 删除测试数据（如果需要）
+# HDEL config:all "test:app3:redis_timeout"
+```
+
+执行完上述命令后，你就可以进行各种查询操作了。数据会按照你的示例格式存储在Redis中。
+
+

@@ -1,0 +1,96 @@
+快速测试Redis连接
+
+很好！现在截图区域的问题已经解决了（1024x470 在屏幕范围内）。但是还有两个问题需要处理：
+
+## 1. Redis 配置错误（已解决）
+看到启动时的错误已经消失了：
+```
+? Redis连接失败: Redis.__init__() got an unexpected keyword argument 'charset'
+```
+这个错误是因为你更新了 redis-py 到新版本，不再支持 'charset' 参数。现在看起来已经修复了。
+
+## 2. 主要的错误：配置监听问题
+```
+?? 监听流时出错: 'NoneType' object has no attribute 'xreadgroup'
+```
+
+这个错误来自 `config_manager.py` 中的配置监听功能。问题在于 Redis Stream 不存在或配置不正确。
+
+### 解决方案：
+
+**选项1：临时禁用配置监听（快速修复）**
+在 `host_b_subtitle.py` 中，找到 `init_config_with_fallback()` 函数，注释掉订阅部分：
+
+```python
+# 订阅配置变更
+try:
+    # cm.subscribe(on_config_change, keys=config_keys)  # 临时注释掉这行
+    print("?? 配置监听已禁用")
+except Exception as e:
+    print(f"?? 配置订阅失败: {e}")
+```
+
+**选项2：创建必要的 Redis Stream**
+
+在 Redis 服务器上创建配置流：
+
+```python
+# 在 Python 中执行
+import redis
+r = redis.Redis(host='192.168.10.61', password='Am147258369', decode_responses=True)
+
+# 创建配置流和消费者组
+stream_key = 'config:updates'
+group_name = 'config_consumers'
+
+try:
+    # 创建流（如果不存在）
+    r.xgroup_create(stream_key, group_name, id='0', mkstream=True)
+    print(f"? 创建流 {stream_key} 和消费者组 {group_name}")
+except Exception as e:
+    print(f"流可能已存在: {e}")
+```
+
+**选项3：修改 config_manager.py 中的订阅逻辑**
+
+检查 `config_manager.py` 中的 `subscribe` 方法，添加错误处理：
+
+```python
+def subscribe(self, callback, keys=None, group_name='config_consumers', consumer_name=None):
+    """订阅配置变更"""
+    try:
+        # 检查流是否存在，如果不存在则创建
+        stream_key = 'config:updates'
+        
+        # 尝试创建消费者组（如果不存在）
+        try:
+            self.redis.xgroup_create(stream_key, group_name, id='0', mkstream=True)
+        except Exception as e:
+            # 组可能已存在
+            pass
+        
+        # 然后继续订阅...
+        
+    except Exception as e:
+        print(f"订阅失败: {e}")
+        # 不抛出异常，让程序继续运行
+```
+
+## 临时运行建议
+
+现在程序其实已经在正常运行了（可以看到 Redis #1, #2 等保存成功），只是配置监听有错误。如果你想立即使用，可以：
+
+1. 暂时忽略这个错误（不影响主要功能）
+2. 或者按照选项1注释掉订阅行
+
+**快速测试Redis连接：**
+```python
+python -c "
+import redis
+r = redis.Redis(host='192.168.10.61', password='Am147258369', decode_responses=True)
+print('连接成功' if r.ping() else '连接失败')
+print('Redis版本:', r.info('server')['redis_version'])
+"
+```
+
+你想采用哪种方案？我可以帮你修改相应的代码。
